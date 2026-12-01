@@ -23,6 +23,9 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install yt-dlp imageio-ffmpeg
 ```
 
+Проверить логику субтитров и перевода без сети: `.venv\Scripts\python.exe youtube_downloader.py --self-test`
+(должно быть «OK: 7 из 7», окно не открывается, `run.log` не трогается).
+
 ## Как пользоваться окном
 
 1. Вставьте ссылки в верхнее поле — по одной в строке. Ссылка на плейлист скачается целиком,

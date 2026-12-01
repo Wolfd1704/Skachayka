@@ -13,7 +13,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+from contextlib import contextmanager
 import time
 import traceback
 import tkinter as tk
@@ -1986,6 +1988,14 @@ class App(tk.Tk):
             self._report_en_subtitles(prefix, status)
         return status, used
 
+    def _translate_line(self, text: str) -> str:
+        """Перевести одну строку; отдельным методом — чтобы самопроверка могла подменить."""
+        return translate_text(text)
+
+    def _log_file(self, text: str) -> None:
+        """Продублировать строку в run.log (самопроверка это отключает)."""
+        log_line(text)
+
     def _translate_subtitles(self, path: Path, prefix: str) -> None:
         """Перевести сохранённые английские субтитры на русский (Google gtx)."""
         srt_path = path.with_suffix(".srt")
@@ -2003,7 +2013,7 @@ class App(tk.Tk):
                 time.sleep(TRANSLATE_PAUSE)
         except Exception as exc:
             # Ничего не перезаписываем: английские субтитры остаются как есть.
-            log_line(f"перевод субтитров: {type(exc).__name__}: {exc}")
+            self._log_file(f"перевод субтитров: {type(exc).__name__}: {exc}")
             self.events.put(
                 (
                     "log",
@@ -2024,7 +2034,7 @@ class App(tk.Tk):
         """Перевести пачку реплик одним запросом; при склейке строк — по одной."""
         texts = [body for _begin, _finish, body in chunk]
         try:
-            parts = translate_text(TRANSLATE_SEPARATOR.join(texts)).split(
+            parts = self._translate_line(TRANSLATE_SEPARATOR.join(texts)).split(
                 TRANSLATE_SEPARATOR
             )
         except Exception:  # пачка не прошла — пробуем по одной
@@ -2033,7 +2043,7 @@ class App(tk.Tk):
             return [part.strip() for part in parts]
         parts = []
         for text in texts:
-            parts.append(translate_text(text).strip())
+            parts.append(self._translate_line(text).strip())
             time.sleep(TRANSLATE_PAUSE)
         return parts
 
@@ -2144,6 +2154,250 @@ class App(tk.Tk):
         self.after(100, self._poll_events)
 
 
+# Офлайн-самопроверка: `youtube_downloader.py --self-test`. Сеть не используется.
+# Окно не создаётся: методы субтитров берут из App только журнал.
+class _SelfTestApp(App):
+    """App без tkinter: те же методы, но вместо окна только очередь журнала."""
+
+    def __init__(self) -> None:
+        self.events: queue.Queue = queue.Queue()
+
+    def _log_file(self, text: str) -> None:
+        """В самопроверке рабочий run.log не трогаем."""
+        pass
+
+
+def _expect(condition: bool, message: str) -> None:
+    """Провалить проверку с понятным сообщением."""
+    if not condition:
+        raise AssertionError(message)
+
+
+@contextmanager
+def _self_test_dir(files: dict[str, str]):
+    """Временная папка с «Ролик.mp4» и субтитрами «Ролик.<имя>»."""
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = Path(raw)
+        media = tmp / "Ролик.mp4"
+        media.write_bytes(b"")
+        for name, text in files.items():
+            (tmp / f"Ролик.{name}").write_text(text, encoding="utf-8")
+        yield tmp, media
+
+
+def _self_test_log(app: _SelfTestApp) -> list[str]:
+    """Забрать из очереди только строки журнала."""
+    lines: list[str] = []
+    while not app.events.empty():
+        event = app.events.get()
+        if event[0] == "log":
+            lines.append(event[1])
+    return lines
+
+
+def _check_parse_timecode() -> None:
+    _expect(parse_timecode("01:02:03") == 3723, "01:02:03 != 3723")
+    _expect(parse_timecode(" 00:00:00 ") == 0, "нули с пробелами")
+    _expect(parse_timecode("") is None, "пустая строка -> None")
+    _expect(parse_timecode("   ") is None, "пробелы -> None")
+    for bad in ("12:60", "00:60:00", "1:2:3", "abc", "00:00:60"):
+        try:
+            parse_timecode(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad!r} должен давать ValueError")
+
+
+def _check_parse_srt() -> None:
+    srt = (
+        "1\n00:00:01,000 --> 00:00:02,500\n<b>Привет</b> &amp; пока\nвторая строка\n\n"
+        "2\n00:00:02,500 --> 00:00:03,000\nПривет & пока вторая строка\n\n"
+        "3\n00:00:04,000 --> 00:00:05,000\n\n"
+        "мусор без таймкода\n"
+    )
+    cues = parse_srt(srt)
+    _expect(len(cues) == 1, f"ожидалась 1 реплика, а не {len(cues)}")
+    start, end, body = cues[0]
+    _expect(abs(start - 1.0) < 1e-6 and abs(end - 2.5) < 1e-6, "тайминги")
+    _expect(body == "Привет & пока вторая строка", f"текст: {body!r}")
+    vtt = parse_srt("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nvtt &amp;text\n")
+    _expect(len(vtt) == 1 and vtt[0][2] == "vtt &text", "webvtt")
+
+
+def _check_chunks() -> None:
+    cues = [(float(i), float(i) + 1, "x" * 100) for i in range(80)]
+    chunks = subtitle_chunks(cues)
+    _expect(sum(len(chunk) for chunk in chunks) == len(cues), "потеряны реплики")
+    _expect(all(chunks), "пустая пачка")
+    _expect(all(len(chunk) <= TRANSLATE_BATCH_CUES for chunk in chunks), "лимит реплик")
+    _expect(
+        all(sum(len(cue[2]) for cue in chunk) <= TRANSLATE_BATCH_CHARS for chunk in chunks),
+        "лимит символов",
+    )
+    _expect(subtitle_chunks([]) == [], "пустой вход")
+    long_cue = [(0.0, 1.0, "y" * (TRANSLATE_BATCH_CHARS + 10))]
+    _expect(len(subtitle_chunks(long_cue)) == 1, "длинная реплика — своя пачка")
+
+
+def _check_subtitle_choice() -> None:
+    app = _SelfTestApp()
+    srt_ru = "1\n00:00:01,000 --> 00:00:02,000\nрусский текст\n"
+    srt_en = "1\n00:00:01,000 --> 00:00:02,000\nenglish text\n"
+    cases = [
+        ({"ru.srt": srt_ru, "en.srt": srt_en}, "ru", "ok", "ru", "русский текст"),
+        ({"en-US.vtt": "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n"}, "ru", "ok", "en-US", "hi"),
+        ({"de.srt": srt_en}, "ru", "none", "", ""),
+        ({"ru.vtt": "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nvtt\n", "ru-RU.srt": srt_ru}, "ru", "ok", "ru-RU", "русский текст"),
+        ({"srt": srt_ru}, "ru", "none", "", ""),  # готовый «Ролик.srt» — не язык
+    ]
+    for files, lang, want_status, want_used, want_text in cases:
+        with _self_test_dir(files) as (tmp, media):
+            status, used = app._save_subtitles(media, media, lang, None, None, "")
+            label = ", ".join(files)
+            _expect(
+                (status, used) == (want_status, want_used),
+                f"{label}: ({status}, {used})",
+            )
+            srt_path = media.with_suffix(".srt")
+            if want_text:
+                _expect(want_text in srt_path.read_text(encoding="utf-8"), f"{label}: текст")
+            leftovers = sorted(p.name for p in tmp.iterdir())
+            if want_status == "ok":
+                _expect(
+                    leftovers == ["Ролик.mp4", "Ролик.srt", "Ролик.txt"],
+                    f"{label}: в папке {leftovers}",
+                )
+            _self_test_log(app)
+
+
+def _check_empty_subtitles() -> None:
+    app = _SelfTestApp()
+    with _self_test_dir({"ru.srt": "", "ru.vtt": "WEBVTT\n\n"}) as (tmp, media):
+        status, used = app._save_subtitles(media, media, "ru", None, None, "")
+        _expect((status, used) == ("empty", ""), f"пустые: ({status}, {used})")
+        _expect(
+            sorted(p.name for p in tmp.iterdir()) == ["Ролик.mp4"],
+            "пустые файлы не удалены",
+        )
+    with _self_test_dir({"ru.srt": "1\n00:00:01,000 --> 00:00:02,000\nтекст\n"}) as (
+        tmp,
+        media,
+    ):
+        status, used = app._save_subtitles(media, media, "ru", 3600, None, "")
+        _expect((status, used) == ("range", "ru"), f"диапазон: ({status}, {used})")
+        _expect((tmp / "Ролик.ru.srt").is_file(), "файл вне диапазона удалён")
+        _expect(
+            any("нет текста в выбранном диапазоне" in line for line in _self_test_log(app)),
+            "нет сообщения о диапазоне",
+        )
+
+
+def _check_translation() -> None:
+    app = _SelfTestApp()
+    cues = [(i * 2.0, i * 2.0 + 1.5, f"line {i} " + "word " * 10) for i in range(60)]
+
+    def run(fake):
+        with _self_test_dir({}) as (_tmp, media):
+            write_subtitles(cues, media.with_suffix(".srt"), media.with_suffix(".txt"))
+            calls: list[str] = []
+
+            def counting(text: str) -> str:
+                calls.append(text)
+                return fake(text)
+
+            original = app._translate_line
+            app._translate_line = counting
+            try:
+                app._translate_subtitles(media, "")
+            finally:
+                app._translate_line = original
+            return (
+                calls,
+                media.with_suffix(".srt").read_text(encoding="utf-8"),
+                _self_test_log(app),
+            )
+
+    calls, srt, log = run(lambda text: text.replace("word", "слово"))
+    _expect(1 < len(calls) < len(cues), f"нет батчинга: {len(calls)} запросов")
+    _expect("слово" in srt and "word" not in srt, "текст не переведён")
+    _expect(any("Машинный перевод" in line for line in log), "нет пометки о переводе")
+
+    def no_separator(text: str) -> str:
+        if TRANSLATE_SEPARATOR in text:
+            raise RuntimeError("пачка не прошла")
+        return "перевод " + text
+
+    _, srt, _log = run(no_separator)
+    _expect(
+        "перевод line 0" in srt and "перевод line 59" in srt,
+        "нет отката на поштучный перевод",
+    )
+
+    def offline(_text: str) -> str:
+        raise urllib.error.URLError("нет сети")
+
+    _, srt, log = run(offline)
+    _expect("word" in srt, "файл изменён при сбое сервиса")
+    _expect(
+        any("Перевод недоступен (нет связи с сервисом)" in line for line in log),
+        f"журнал: {log}",
+    )
+
+    def breaks_midway(text: str) -> str:
+        if "line 30" in text:
+            raise urllib.error.URLError("обрыв")
+        return text.replace("word", "слово")
+
+    _, srt, log = run(breaks_midway)
+    _expect("word" in srt and "слово" not in srt, "частичный перевод записан в файл")
+    _expect(
+        sum("Перевод недоступен" in line for line in log) == 1,
+        f"сообщений о сбое: {log}",
+    )
+
+
+def _check_translate_errors() -> None:
+    http = urllib.error.HTTPError("u", 429, "Too Many", {}, None)
+    _expect(translate_error_reason(http) == "HTTP 429", "429")
+    _expect(
+        translate_error_reason(urllib.error.URLError("нет")) == "нет связи с сервисом",
+        "сеть",
+    )
+    _expect(translate_error_reason(ValueError("x")) == "ValueError", "прочее")
+
+
+def run_self_test() -> int:
+    """Офлайн-проверки логики субтитров и перевода. 0 — всё хорошо, 1 — есть провал."""
+    try:
+        sys.stdout.reconfigure(errors="replace")  # консоль Windows и кириллица
+    except Exception:
+        pass
+    checks = [
+        ("parse_timecode", _check_parse_timecode),
+        ("parse_srt", _check_parse_srt),
+        ("subtitle_chunks", _check_chunks),
+        ("выбор языка субтитров", _check_subtitle_choice),
+        ("удаление пустых файлов", _check_empty_subtitles),
+        ("батчинг перевода", _check_translation),
+        ("причины сбоя перевода", _check_translate_errors),
+    ]
+    failed = 0
+    for name, check in checks:
+        try:
+            check()
+        except AssertionError as exc:
+            failed += 1
+            print(f"[FAIL] {name}: {exc}")
+        except Exception as exc:  # неожиданный сбой — тоже провал
+            failed += 1
+            print(f"[FAIL] {name}: {type(exc).__name__}: {exc}")
+        else:
+            print(f"[ok] {name}")
+    total = len(checks)
+    print(f"{'OK' if not failed else 'ПРОВАЛ'}: {total - failed} из {total}")
+    return 1 if failed else 0
+
+
 def main() -> None:
     log_line("=== запуск ===")
     log_line(
@@ -2166,4 +2420,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv[1:]:
+        raise SystemExit(run_self_test())
     main()
