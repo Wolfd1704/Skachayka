@@ -1,0 +1,16 @@
+# Окружение и сборка
+.venv/
+dist/
+engine/
+build/
+*.spec
+
+# Личные файлы и настройки
+downloads/
+settings.json
+archive.json
+run.log
+
+# Python
+__pycache__/
+*.pyc
