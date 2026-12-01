@@ -133,6 +133,7 @@ TRANSLATE_URL = (
     "?client=gtx&sl=auto&tl=ru&dt=t&q="  # sl=auto: в фолбэке бывает и не английский
 )
 TRANSLATE_SEPARATOR = "\n@@@\n"  # gtx сохраняет переводы строк, по ним режем батч
+MYMEMORY_URL = "https://api.mymemory.translated.net/get?q={}&langpair={}"
 TRANSLATE_BATCH_CHARS = 1500
 TRANSLATE_BATCH_CUES = 25
 TRANSLATE_PAUSE = 0.4  # пауза между запросами, чтобы не ловить 429
@@ -529,12 +530,31 @@ def translate_text(text: str) -> str:
         return _translate_request(text)
 
 
+def translate_text_mymemory(text: str, source: str) -> str:
+    """Запасной перевод через MyMemory (без ключа, лимит ~1000 слов в день)."""
+    langpair = quote(f"{source.split('-')[0] or 'en'}|ru")
+    request = urllib.request.Request(
+        MYMEMORY_URL.format(quote(text), langpair),
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        data = json.loads(response.read().decode("utf-8", "replace"))
+    if str(data.get("responseStatus")) != "200":
+        raise RuntimeError(data.get("responseDetails") or "сервис отказал")
+    translated = (data.get("responseData") or {}).get("translatedText") or ""
+    if not translated:
+        raise RuntimeError("пустой ответ")
+    return translated
+
+
 def translate_error_reason(exc: Exception) -> str:
     """Короткая причина сбоя перевода для журнала."""
     if isinstance(exc, urllib.error.HTTPError):
         return f"HTTP {exc.code}"
     if isinstance(exc, urllib.error.URLError):
         return "нет связи с сервисом"
+    if isinstance(exc, RuntimeError) and str(exc):
+        return str(exc)  # например, «Google: HTTP 429; MyMemory: …»
     return type(exc).__name__
 
 
@@ -1751,7 +1771,7 @@ class App(tk.Tk):
                     )
             # Выбран русский, а текст оказался на другом языке — переводим.
             if status == "ok" and lang == "ru" and not used.startswith("ru"):
-                self._translate_subtitles(path, prefix)
+                self._translate_subtitles(path, prefix, used)
         self._remember_file(url, path, settings, out_dir)
         return path, False
 
@@ -1989,23 +2009,30 @@ class App(tk.Tk):
         return status, used
 
     def _translate_line(self, text: str) -> str:
-        """Перевести одну строку; отдельным методом — чтобы самопроверка могла подменить."""
+        """Перевести строку основным сервисом; метод, чтобы самопроверка могла подменить."""
         return translate_text(text)
+
+    def _translate_backup(self, text: str, source: str) -> str:
+        """Перевести строку запасным сервисом (MyMemory); тоже подменяется в самопроверке."""
+        return translate_text_mymemory(text, source)
 
     def _log_file(self, text: str) -> None:
         """Продублировать строку в run.log (самопроверка это отключает)."""
         log_line(text)
 
-    def _translate_subtitles(self, path: Path, prefix: str) -> None:
-        """Перевести сохранённые английские субтитры на русский (Google gtx)."""
+    def _translate_subtitles(self, path: Path, prefix: str, source: str) -> None:
+        """Перевести сохранённые субтитры на русский (gtx, при сбое — MyMemory)."""
         srt_path = path.with_suffix(".srt")
         cues = parse_srt(srt_path.read_text(encoding="utf-8", errors="replace"))
         if not cues:
             return
         translated: list[tuple[float, float, str]] = []
+        services: list[str] = []
         try:
             for chunk in subtitle_chunks(cues):
-                parts = self._translate_chunk(chunk)
+                parts, service = self._translate_chunk(chunk, source)
+                if service not in services:
+                    services.append(service)
                 translated.extend(
                     (begin, finish, part or body)
                     for (begin, finish, body), part in zip(chunk, parts)
@@ -2026,26 +2053,49 @@ class App(tk.Tk):
         self.events.put(
             (
                 "log",
-                f"{prefix}Машинный перевод (Google): {srt_path.name}, {path.stem}.txt",
+                f"{prefix}Машинный перевод ({' и '.join(services)}): "
+                f"{srt_path.name}, {path.stem}.txt",
             )
         )
 
-    def _translate_chunk(self, chunk: list[tuple[float, float, str]]) -> list[str]:
-        """Перевести пачку реплик одним запросом; при склейке строк — по одной."""
+    def _translate_chunk(
+        self, chunk: list[tuple[float, float, str]], source: str
+    ) -> tuple[list[str], str]:
+        """Перевести пачку; вернуть тексты и имя сработавшего сервиса."""
         texts = [body for _begin, _finish, body in chunk]
         try:
             parts = self._translate_line(TRANSLATE_SEPARATOR.join(texts)).split(
                 TRANSLATE_SEPARATOR
             )
-        except Exception:  # пачка не прошла — пробуем по одной
-            parts = []
+        except Exception as gtx_error:  # 429/таймаут — сразу запасной сервис
+            translated: list[str] = []
+            for text in texts:
+                translated.append(self._backup_line(text, source, gtx_error))
+                time.sleep(TRANSLATE_PAUSE)
+            return translated, "MyMemory"
         if len(parts) == len(texts):
-            return [part.strip() for part in parts]
-        parts = []
+            return [part.strip() for part in parts], "Google"
+        # gtx склеил строки: по одной, при повторном сбое — запасной сервис.
+        translated: list[str] = []
+        used_backup = False
         for text in texts:
-            parts.append(self._translate_line(text).strip())
+            try:
+                translated.append(self._translate_line(text).strip())
+            except Exception as gtx_error:
+                used_backup = True
+                translated.append(self._backup_line(text, source, gtx_error))
             time.sleep(TRANSLATE_PAUSE)
-        return parts
+        return translated, "MyMemory" if used_backup else "Google"
+
+    def _backup_line(self, text: str, source: str, gtx_error: Exception) -> str:
+        """Перевести строку запасным сервисом или объяснить, почему не вышло оба."""
+        try:
+            return self._translate_backup(text, source).strip()
+        except Exception as backup_error:
+            raise RuntimeError(
+                f"Google: {translate_error_reason(gtx_error)}; "
+                f"MyMemory: {translate_error_reason(backup_error)}"
+            ) from backup_error
 
     def _report_en_subtitles(self, prefix: str, status: str) -> None:
         """«Субтитры (en) не найдены/пустые» — после основного или второго прохода."""
@@ -2295,22 +2345,31 @@ def _check_empty_subtitles() -> None:
 def _check_translation() -> None:
     app = _SelfTestApp()
     cues = [(i * 2.0, i * 2.0 + 1.5, f"line {i} " + "word " * 10) for i in range(60)]
+    small = cues[:5]
 
-    def run(fake):
+    def run(gtx, backup=None, cues_list=None):
+        items = cues_list or cues
         with _self_test_dir({}) as (_tmp, media):
-            write_subtitles(cues, media.with_suffix(".srt"), media.with_suffix(".txt"))
+            write_subtitles(items, media.with_suffix(".srt"), media.with_suffix(".txt"))
             calls: list[str] = []
 
-            def counting(text: str) -> str:
+            def gtx_line(text: str) -> str:
                 calls.append(text)
-                return fake(text)
+                return gtx(text)
 
-            original = app._translate_line
-            app._translate_line = counting
+            def backup_line(text: str, source: str) -> str:
+                if backup is None:
+                    raise urllib.error.URLError("MyMemory недоступен")
+                return backup(text, source)
+
+            original_gtx, original_backup = app._translate_line, app._translate_backup
+            app._translate_line = gtx_line
+            app._translate_backup = backup_line
             try:
-                app._translate_subtitles(media, "")
+                app._translate_subtitles(media, "", "en")
             finally:
-                app._translate_line = original
+                app._translate_line = original_gtx
+                app._translate_backup = original_backup
             return (
                 calls,
                 media.with_suffix(".srt").read_text(encoding="utf-8"),
@@ -2320,36 +2379,49 @@ def _check_translation() -> None:
     calls, srt, log = run(lambda text: text.replace("word", "слово"))
     _expect(1 < len(calls) < len(cues), f"нет батчинга: {len(calls)} запросов")
     _expect("слово" in srt and "word" not in srt, "текст не переведён")
-    _expect(any("Машинный перевод" in line for line in log), "нет пометки о переводе")
+    _expect(any("Машинный перевод (Google)" in line for line in log), f"журнал: {log}")
 
-    def no_separator(text: str) -> str:
-        if TRANSLATE_SEPARATOR in text:
-            raise RuntimeError("пачка не прошла")
-        return "перевод " + text
+    def merged(_text: str) -> str:
+        return "одна строка"
 
-    _, srt, _log = run(no_separator)
+    _, srt, _ = run(merged, cues_list=small)
+    _expect("одна строка" in srt, "нет перевода по одной строке")
+
+    def gtx_429(_text: str) -> str:
+        raise urllib.error.HTTPError("u", 429, "Too Many", {}, None)
+
+    def mymemory(text: str, source: str) -> str:
+        return "ml " + text
+
+    calls, srt, log = run(gtx_429, mymemory, small)
+    _expect("ml line 0" in srt and "ml line 4" in srt, "запасной сервис не сработал")
+    _expect(any("Машинный перевод (MyMemory)" in line for line in log), f"журнал: {log}")
+
+    def gtx_breaks_late(text: str) -> str:
+        if "line 55" in text:
+            raise urllib.error.URLError("обрыв")
+        return text.replace("word", "слово")
+
+    _, srt, log = run(gtx_breaks_late, mymemory)
+    _expect(any("Google и MyMemory" in line for line in log), f"журнал: {log}")
+    _expect("ml line 55" in srt and "ml line 59" in srt, "поздняя пачка не переведена")
+
+    _, srt, log = run(gtx_429, None, small)
+    _expect("word" in srt, "файл изменён при отказе обоих сервисов")
     _expect(
-        "перевод line 0" in srt and "перевод line 59" in srt,
-        "нет отката на поштучный перевод",
+        any(
+            "Перевод недоступен (Google: HTTP 429; MyMemory: нет связи с сервисом)"
+            in line
+            for line in log
+        ),
+        f"журнал: {log}",
     )
 
     def offline(_text: str) -> str:
         raise urllib.error.URLError("нет сети")
 
-    _, srt, log = run(offline)
+    _, srt, log = run(offline, None)
     _expect("word" in srt, "файл изменён при сбое сервиса")
-    _expect(
-        any("Перевод недоступен (нет связи с сервисом)" in line for line in log),
-        f"журнал: {log}",
-    )
-
-    def breaks_midway(text: str) -> str:
-        if "line 30" in text:
-            raise urllib.error.URLError("обрыв")
-        return text.replace("word", "слово")
-
-    _, srt, log = run(breaks_midway)
-    _expect("word" in srt and "слово" not in srt, "частичный перевод записан в файл")
     _expect(
         sum("Перевод недоступен" in line for line in log) == 1,
         f"сообщений о сбое: {log}",
