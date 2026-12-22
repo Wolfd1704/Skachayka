@@ -9,6 +9,7 @@ build/
 downloads/
 settings.json
 archive.json
+queue.json
 run.log
 
 # Python

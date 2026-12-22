@@ -1,0 +1,6 @@
+# Окружение для запуска и сборки (Python 3.10+):
+#   python -m venv .venv
+#   .venv\Scripts\python.exe -m pip install -r requirements.txt
+yt-dlp==2026.12.12
+imageio-ffmpeg==0.8.1
+pyinstaller==6.22.3

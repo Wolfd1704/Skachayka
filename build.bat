@@ -7,14 +7,14 @@ if not exist ".venv\Scripts\python.exe" (
     echo Не найдено окружение .venv в папке программы.
     echo Создайте его командами:
     echo   python -m venv .venv
-    echo   .venv\Scripts\python.exe -m pip install yt-dlp imageio-ffmpeg
+    echo   .venv\Scripts\python.exe -m pip install -r requirements.txt
     goto :fail
 )
 
 set "PYINSTALLER=.venv\Scripts\pyinstaller.exe"
 if not exist "%PYINSTALLER%" (
-    echo PyInstaller не установлен, ставлю его в .venv...
-    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check pyinstaller
+    echo PyInstaller не установлен, ставлю окружение из requirements.txt...
+    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
     if errorlevel 1 goto :fail
 )
 

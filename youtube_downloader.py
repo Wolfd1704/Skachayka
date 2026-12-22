@@ -5,9 +5,10 @@
 """
 from __future__ import annotations
 
-import glob
+import functools
 import html
 import json
+import os
 import queue
 import re
 import shutil
@@ -32,6 +33,7 @@ APP_DIR = (Path(sys.executable) if FROZEN else Path(__file__)).resolve().parent
 DEFAULT_DIR = APP_DIR / "downloads"
 SETTINGS_PATH = APP_DIR / "settings.json"
 ARCHIVE_PATH = APP_DIR / "archive.json"
+QUEUE_PATH = APP_DIR / "queue.json"
 LOG_PATH = APP_DIR / "run.log"
 LOG_LIMIT = 1_000_000
 ENGINE_DIR = APP_DIR / "engine"
@@ -106,18 +108,6 @@ AUDIO_FORMATS = ["MP3", "M4A", "OPUS", "WAV", "FLAC"]
 AUDIO_BITRATES = ["320 kbps", "256 kbps", "192 kbps", "128 kbps", "96 kbps"]
 LOSSLESS_FORMATS = {"wav", "flac"}
 LOSSLESS_LABEL = "без потерь"
-MEDIA_SUFFIXES = {
-    ".mp4",
-    ".mkv",
-    ".webm",
-    ".mp3",
-    ".m4a",
-    ".opus",
-    ".ogg",
-    ".flac",
-    ".wav",
-    ".aac",
-}
 SUBTITLE_LANGS = {
     "Не сохранять": "",
     "Русский (ru)": "ru",
@@ -134,6 +124,7 @@ TRANSLATE_URL = (
 )
 TRANSLATE_SEPARATOR = "\n@@@\n"  # gtx сохраняет переводы строк, по ним режем батч
 MYMEMORY_URL = "https://api.mymemory.translated.net/get?q={}&langpair={}"
+MYMEMORY_MAX_BYTES = 500  # предел одного запроса q в байтах UTF-8
 TRANSLATE_BATCH_CHARS = 1500
 TRANSLATE_BATCH_CUES = 25
 TRANSLATE_PAUSE = 0.4  # пауза между запросами, чтобы не ловить 429
@@ -228,6 +219,43 @@ def save_archive(archive: dict) -> None:
             json.dumps(archive, ensure_ascii=False, indent=1), encoding="utf-8"
         )
         tmp.replace(ARCHIVE_PATH)
+    except OSError:
+        pass
+
+
+def _queue_urls(value: object) -> list[str]:
+    """Список ссылок из файла состояния: только непустые строки."""
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
+def load_queue() -> dict:
+    """Очередь и ошибки прошлого запуска: {"pending": [...], "failed": [...]}."""
+    try:
+        data = json.loads(QUEUE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"pending": [], "failed": []}
+    if not isinstance(data, dict):
+        return {"pending": [], "failed": []}
+    return {
+        "pending": _queue_urls(data.get("pending")),
+        "failed": _queue_urls(data.get("failed")),
+    }
+
+
+def save_queue(pending: list[str], failed: list[str]) -> None:
+    """Сохранить очередь и ошибки; оба списка пусты — файл удаляется."""
+    try:
+        if pending or failed:
+            data = {"pending": pending, "failed": failed}
+            tmp = QUEUE_PATH.with_name(QUEUE_PATH.name + ".tmp")
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
+            )
+            tmp.replace(QUEUE_PATH)
+        elif QUEUE_PATH.exists():
+            QUEUE_PATH.unlink()
     except OSError:
         pass
 
@@ -331,8 +359,22 @@ def install_engine(engine_dir: Path, progress=log_line) -> str:
     return version
 
 
+def archive_profile(settings: dict) -> str:
+    """Метка режима и качества для ключа архива.
+
+    Видео: video-<высота> или video-best; аудио: audio-<формат> или
+    audio-<формат>-<битрейт> (у форматов без потерь битрейта нет).
+    """
+    if settings.get("mode") == "audio":
+        codec = (settings.get("audio_format") or "mp3").lower()
+        bitrate = str(settings.get("audio_bitrate") or "").split()
+        return f"audio-{codec}-{bitrate[0]}" if bitrate else f"audio-{codec}"
+    height = video_height(str(settings.get("video_quality") or ""))
+    return f"video-{height}" if height else "video-best"
+
+
 def archive_key(url: str, settings: dict, out_dir: Path) -> str | None:
-    """Ключ архива: ролик + обрезка + папка; None — в ссылке нет id ролика."""
+    """Ключ архива: ролик + режим/качество + обрезка + папка; None — нет id."""
     video_id = video_url(url)
     if not video_id:
         return None
@@ -340,7 +382,9 @@ def archive_key(url: str, settings: dict, out_dir: Path) -> str | None:
         directory = out_dir.resolve()
     except OSError:
         directory = out_dir
-    return f"{video_id}|{archive_trim(settings)}|{directory}"
+    return (
+        f"{video_id}|{archive_profile(settings)}|{archive_trim(settings)}|{directory}"
+    )
 
 
 SHORT_ERRORS = (
@@ -382,6 +426,28 @@ def short_error(message: str) -> str:
         if marker in low:
             return short
     return line[:160] + ("…" if len(line) > 160 else "") or "неизвестная ошибка"
+
+
+def format_attempts(mode: str, video_quality: str) -> list[str]:
+    """Селекторы формата по порядку: основной, затем запасные на случай HTTP 403."""
+    if mode == "audio":
+        return ["ba/b", "ba[ext=m4a]/ba[ext=mp4]/b", "b"]
+    height = video_height(video_quality)
+    if height:
+        main = f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]"
+        other = f"bv*[height<={height}]+ba/b[height<={height}]/b"
+        return [f"{main}/{other}", other, f"b[height<={height}]/b"]
+    return ["bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b", "bv*+ba/b", "b"]
+
+
+def should_retry_format(message: str) -> bool:
+    """Сбой потока (HTTP 403) или нет выбранного формата — повторить с запасным."""
+    low = (message or "").lower()
+    return (
+        "http error 403" in low
+        or "403: forbidden" in low
+        or "requested format is not available" in low
+    )
 
 
 def saved_choice(saved: dict, key: str, choices: list[str], default: str) -> str:
@@ -452,6 +518,38 @@ def saved_timecode(saved: dict, key: str) -> str:
     except ValueError:
         return ""
     return value.strip()
+
+
+def parse_playlist_number(value: str, label: str) -> int | None:
+    """Номер ролика в плейлисте: пусто — None, иначе целое от 1."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(f"Номер «{label}» — целое число от 1, например 10.")
+    return int(text)
+
+
+def saved_playlist_number(saved: dict, key: str) -> str:
+    """Сохранённый номер диапазона плейлиста, если он корректен; иначе пусто."""
+    value = saved.get(key)
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    return text if text.isdigit() and int(text) >= 1 else ""
+
+
+def playlist_slice(
+    total: int, start: int | None, end: int | None
+) -> tuple[int, int]:
+    """Границы диапазона роликов плейлиста (с 1, конец включительно).
+
+    Пустое начало — с первого ролика, пустой конец — до последнего;
+    конец больше total обрезается; first > last — диапазон пуст.
+    """
+    first = 1 if start is None else start
+    last = total if end is None else min(end, total)
+    return first, last
 
 
 def srt_seconds(value: str) -> float:
@@ -530,21 +628,61 @@ def translate_text(text: str) -> str:
         return _translate_request(text)
 
 
-def translate_text_mymemory(text: str, source: str) -> str:
-    """Запасной перевод через MyMemory (без ключа, лимит ~1000 слов в день)."""
-    langpair = quote(f"{source.split('-')[0] or 'en'}|ru")
-    request = urllib.request.Request(
-        MYMEMORY_URL.format(quote(text), langpair),
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        data = json.loads(response.read().decode("utf-8", "replace"))
-    if str(data.get("responseStatus")) != "200":
-        raise RuntimeError(data.get("responseDetails") or "сервис отказал")
+def split_mymemory_text(text: str, limit: int = MYMEMORY_MAX_BYTES) -> list[str]:
+    """Разбить текст на куски не больше limit байт UTF-8: по словам, если можно."""
+    rest = (text or "").strip()
+    pieces: list[str] = []
+    while rest:
+        if len(rest.encode("utf-8")) <= limit:
+            pieces.append(rest)
+            break
+        cut = len(rest)
+        while cut > 1 and len(rest[:cut].encode("utf-8")) > limit:
+            cut -= 1
+        space = rest.rfind(" ", 0, cut + 1)
+        if space > 0:
+            cut = space
+        piece = rest[:cut].strip()
+        if piece:
+            pieces.append(piece)
+        rest = rest[cut:].lstrip()
+    return pieces
+
+
+def parse_mymemory_response(data: dict) -> str:
+    """Разобрать ответ MyMemory: перевод, ошибка или исчерпанный лимит."""
     translated = (data.get("responseData") or {}).get("translatedText") or ""
+    details = str(data.get("responseDetails") or "")
+    upper = f"{translated} {details}".upper()
+    if (
+        data.get("quotaFinished")
+        or "MYMEMORY WARNING" in upper
+        or "USED ALL AVAILABLE FREE" in upper
+    ):
+        raise RuntimeError("дневной лимит исчерпан")
+    if str(data.get("responseStatus")) != "200":
+        raise RuntimeError(details or "сервис отказал")
+    translated = html.unescape(str(translated)).strip()
     if not translated:
         raise RuntimeError("пустой ответ")
     return translated
+
+
+def translate_text_mymemory(text: str, source: str) -> str:
+    """Запасной перевод через MyMemory: без ключа 5000 знаков в день, q ≤ 500 байт."""
+    langpair = quote(f"{source.split('-')[0] or 'en'}|ru")
+    translated_parts: list[str] = []
+    for piece in split_mymemory_text(text):
+        if translated_parts:
+            time.sleep(TRANSLATE_PAUSE)
+        request = urllib.request.Request(
+            MYMEMORY_URL.format(quote(piece), langpair),
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+        translated_parts.append(parse_mymemory_response(data))
+    return " ".join(translated_parts)
 
 
 def translate_error_reason(exc: Exception) -> str:
@@ -618,8 +756,23 @@ def is_playlist_url(url: str) -> bool:
 
 
 def video_url(url: str) -> str:
-    """Ссылка на конкретный ролик из параметра v= (или пусто)."""
-    return (parse_qs(urlparse(url).query).get("v") or [""])[0]
+    """id ролика из ссылки: watch?v=…, youtu.be/…, /shorts/…, /embed/…, /live/…
+
+    Пусто, если ролика в ссылке нет (плейлист, канал, чужой сайт).
+    """
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if "youtu" not in host:
+        return ""
+    query_id = (parse_qs(parsed.query).get("v") or [""])[0]
+    if query_id:
+        return query_id
+    parts = [part for part in parsed.path.split("/") if part]
+    if host.endswith("youtu.be") and parts:
+        return parts[0]
+    if len(parts) >= 2 and parts[0] in ("shorts", "embed", "live", "v"):
+        return parts[1]
+    return ""
 
 
 def progress_prefix(index: int, total: int) -> str:
@@ -659,6 +812,67 @@ def format_labels(info: dict) -> list[str]:
     return labels
 
 
+JS_RUNTIME_BINARIES = {"deno": "deno", "node": "node", "quickjs": "qjs", "bun": "bun"}
+
+
+def _js_runtime_paths(name: str) -> list[str]:
+    """Где искать JS runtime: PATH и обычные папки установки на Windows."""
+    binary = JS_RUNTIME_BINARIES[name]
+    candidates = [shutil.which(binary)]
+    folders: list[str] = []
+    env = os.environ
+    if name == "node":
+        for key in ("ProgramFiles", "ProgramFiles(x86)"):
+            if env.get(key):
+                folders.append(str(Path(env[key]) / "nodejs"))
+        if env.get("LOCALAPPDATA"):
+            folders.append(str(Path(env["LOCALAPPDATA"]) / "Programs" / "nodejs"))
+    elif name == "deno":
+        folders.append(str(Path.home() / ".deno" / "bin"))
+        if env.get("LOCALAPPDATA"):
+            folders.append(str(Path(env["LOCALAPPDATA"]) / "deno"))
+            folders.append(
+                str(Path(env["LOCALAPPDATA"]) / "Microsoft" / "WinGet" / "Links")
+            )
+    elif name == "bun":
+        folders.append(str(Path.home() / ".bun" / "bin"))
+    for folder in folders:
+        candidates.append(str(Path(folder) / f"{binary}.exe"))
+    found: list[str] = []
+    for item in candidates:
+        if item and item not in found and Path(item).is_file():
+            found.append(item)
+    return found
+
+
+@functools.lru_cache(maxsize=1)
+def detect_js_runtimes() -> list[tuple[str, str, str]]:
+    """Найти установленные JS runtime: [(имя, путь, версия)] по важности."""
+    from yt_dlp.globals import supported_js_runtimes
+
+    found: list[tuple[str, str, str]] = []
+    for name in ("deno", "node", "quickjs", "bun"):
+        runtime_cls = supported_js_runtimes.value.get(name)
+        if not runtime_cls:
+            continue
+        for path in _js_runtime_paths(name):
+            info = runtime_cls(path=path).info
+            if info and info.supported:
+                found.append((name, info.path, info.version))
+                break
+    return found
+
+
+def apply_js_runtimes(options: dict) -> dict:
+    """Отдать yt-dlp найденные JS runtime и разрешить решатель с GitHub."""
+    runtimes = detect_js_runtimes()
+    if runtimes:
+        options["js_runtimes"] = {name: {"path": path} for name, path, _ in runtimes}
+        # Без ejs:github yt-dlp не может скачать скрипт-решатель для найденного runtime.
+        options["remote_components"] = ["ejs:github"]
+    return options
+
+
 def build_options(
     mode: str,
     video_quality: str,
@@ -670,6 +884,7 @@ def build_options(
     subtitles: str = "",
     cookies_from_browser: str = "",
     cookies_file: str = "",
+    format_override: str = "",
 ) -> dict:
     """Настройки yt-dlp для выбранного режима, качества и формата."""
     options: dict = {
@@ -707,7 +922,6 @@ def build_options(
         codec = (audio_format or "mp3").lower()
         lossless = codec in LOSSLESS_FORMATS or not audio_bitrate
         quality = "0" if lossless else audio_bitrate.split()[0]
-        options["format"] = "ba/b"
         options["postprocessors"] = [
             {
                 "key": "FFmpegExtractAudio",
@@ -717,18 +931,10 @@ def build_options(
             {"key": "FFmpegMetadata", "add_metadata": True},
         ]
     else:
-        height = video_height(video_quality)
-        if height:
-            options["format"] = (
-                f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]"
-                f"/bv*[height<={height}]+ba"
-                f"/b[height<={height}]/b"
-            )
-        else:
-            options["format"] = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
         options["merge_output_format"] = "mp4"
 
-    return options
+    options["format"] = format_override or format_attempts(mode, video_quality)[0]
+    return apply_js_runtimes(options)
 
 
 NOISE_MARKERS = (
@@ -830,7 +1036,7 @@ class App(tk.Tk):
             f"YouTube — видео и аудио · yt-dlp {yt_dlp.version.__version__} · "
             f"сборка {build_stamp()}"
         )
-        self.geometry("880x800")
+        self.geometry("880x830")
         self.minsize(780, 700)
         self.configure(background=BG)
         self.events: queue.Queue = queue.Queue()
@@ -849,6 +1055,31 @@ class App(tk.Tk):
             f"{'движок из engine' if ENGINE_USED else 'встроенный движок'} · "
             f"сборка {build_stamp()}"
         )
+        runtimes = detect_js_runtimes()
+        if runtimes:
+            self.append_log(
+                "JS runtime: "
+                + ", ".join(f"{name} {version}" for name, _, version in runtimes)
+            )
+        else:
+            self.append_log(
+                "JS runtime не найден (нужен Deno или Node.js 22+) — "
+                "часть форматов YouTube может быть недоступна"
+            )
+        saved_queue = load_queue()
+        if saved_queue["pending"]:
+            self.url_text.insert("1.0", "\n".join(saved_queue["pending"]))
+            self.append_log(
+                f"Восстановлена очередь: {len(saved_queue['pending'])} ссылок — "
+                "нажмите «Скачать»"
+            )
+        if saved_queue["failed"]:
+            self.failed_links = list(saved_queue["failed"])
+            self._update_retry_button()
+            self.append_log(
+                f"Остались ошибки прошлого запуска: {len(self.failed_links)} — "
+                "кнопка «Повторить ошибки»"
+            )
         self.after(1500, self._start_update_check)
 
         DEFAULT_DIR.mkdir(parents=True, exist_ok=True)
@@ -1180,8 +1411,37 @@ class App(tk.Tk):
             trim_row, text="ЧЧ:ММ:СС, пусто — без ограничения", style="Muted.TLabel"
         ).grid(row=0, column=4, padx=(10, 0))
 
+        playlist_row = ttk.Frame(root)
+        playlist_row.grid(row=10, column=0, sticky="ew", pady=(10, 0))
+        ttk.Label(playlist_row, text="Плейлист", style="Muted.TLabel").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.playlist_from_var = tk.StringVar(
+            value=saved_playlist_number(saved, "playlist_from")
+        )
+        self.playlist_to_var = tk.StringVar(
+            value=saved_playlist_number(saved, "playlist_to")
+        )
+        ttk.Label(playlist_row, text="с №", style="Muted.TLabel").grid(
+            row=0, column=1, padx=(8, 0)
+        )
+        ttk.Entry(playlist_row, textvariable=self.playlist_from_var, width=6).grid(
+            row=0, column=2, padx=(4, 0)
+        )
+        ttk.Label(playlist_row, text="по №", style="Muted.TLabel").grid(
+            row=0, column=3, padx=(8, 0)
+        )
+        ttk.Entry(playlist_row, textvariable=self.playlist_to_var, width=6).grid(
+            row=0, column=4, padx=(4, 0)
+        )
+        ttk.Label(
+            playlist_row,
+            text="пусто — весь плейлист; на одиночные ссылки не влияет",
+            style="Muted.TLabel",
+        ).grid(row=0, column=5, padx=(10, 0))
+
         buttons = ttk.Frame(root)
-        buttons.grid(row=10, column=0, sticky="ew", pady=(16, 12))
+        buttons.grid(row=11, column=0, sticky="ew", pady=(16, 12))
         buttons.columnconfigure(0, weight=1)
         self.download_button = ttk.Button(
             buttons, text="Скачать", command=self.start_download, style="Accent.TButton"
@@ -1203,15 +1463,15 @@ class App(tk.Tk):
         self.progress = ttk.Progressbar(
             root, mode="determinate", maximum=100, style="Accent.Horizontal.TProgressbar"
         )
-        self.progress.grid(row=11, column=0, sticky="ew")
+        self.progress.grid(row=12, column=0, sticky="ew")
 
         self.status_var = tk.StringVar(value="Готово к работе")
         self.status_label = ttk.Label(root, textvariable=self.status_var, style="Muted.TLabel")
-        self.status_label.grid(row=12, column=0, sticky="w", pady=(8, 12))
+        self.status_label.grid(row=13, column=0, sticky="w", pady=(8, 12))
 
         log_frame = ttk.Frame(root)
-        log_frame.grid(row=13, column=0, sticky="nsew")
-        root.rowconfigure(13, weight=1)
+        log_frame.grid(row=14, column=0, sticky="nsew")
+        root.rowconfigure(14, weight=1)
         log_frame.columnconfigure(0, weight=1)
         log_frame.rowconfigure(0, weight=1)
         self.log = themed_text(
@@ -1258,6 +1518,8 @@ class App(tk.Tk):
             "audio_bitrate": self.audio_bitrate_var.get(),
             "trim_start": self.trim_start_var.get().strip(),
             "trim_end": self.trim_end_var.get().strip(),
+            "playlist_from": self.playlist_from_var.get().strip(),
+            "playlist_to": self.playlist_to_var.get().strip(),
             "subtitle_lang": self.subtitle_code(),
             "cookie_browser": self.cookie_code(),
             "cookies_file": self.cookies_file_var.get().strip(),
@@ -1310,7 +1572,9 @@ class App(tk.Tk):
         self.probe_thread.start()
 
     def _probe_worker(self, url: str, browser: str = "", cookies_file: str = "") -> None:
-        options = {"quiet": True, "no_warnings": True, "noplaylist": True}
+        options = apply_js_runtimes(
+            {"quiet": True, "no_warnings": True, "noplaylist": True}
+        )
         if cookies_file:
             options["cookiefile"] = cookies_file
         elif browser:
@@ -1463,6 +1727,13 @@ class App(tk.Tk):
         """Начало и конец обрезки в секундах (None — без ограничения)."""
         return parse_timecode(self.trim_start_var.get()), parse_timecode(self.trim_end_var.get())
 
+    def playlist_range(self) -> tuple[int | None, int | None]:
+        """Номера «с» и «по» для роликов плейлиста (None — без ограничения)."""
+        return (
+            parse_playlist_number(self.playlist_from_var.get(), "с"),
+            parse_playlist_number(self.playlist_to_var.get(), "по"),
+        )
+
     def _busy(self) -> bool:
         """Идёт загрузка или обновление движка."""
         return bool(
@@ -1504,6 +1775,17 @@ class App(tk.Tk):
             return
         if end is not None and end <= (start or 0):
             messagebox.showwarning("Проверьте обрезку", "Конец должен быть позже начала.")
+            return
+
+        try:
+            playlist_from, playlist_to = self.playlist_range()
+        except ValueError as exc:
+            messagebox.showwarning("Проверьте диапазон плейлиста", str(exc))
+            return
+        if playlist_from and playlist_to and playlist_from > playlist_to:
+            messagebox.showwarning(
+                "Проверьте диапазон плейлиста", "Номер «с» больше номера «по»."
+            )
             return
 
         out_dir = Path(self.dir_var.get().strip() or DEFAULT_DIR)
@@ -1554,6 +1836,7 @@ class App(tk.Tk):
     def current_settings(self) -> dict:
         """Выбранные параметры в виде, который понимает build_options."""
         trim = self.trim_range()
+        playlist_from, playlist_to = self.playlist_range()
         subtitle_lang = self.subtitle_code()
         if self.mode_var.get() == "audio":
             codec = self.audio_format_var.get()
@@ -1565,6 +1848,8 @@ class App(tk.Tk):
                 "audio_format": codec,
                 "audio_bitrate": bitrate,
                 "trim": trim,
+                "playlist_from": playlist_from,
+                "playlist_to": playlist_to,
                 "subtitle_lang": subtitle_lang,
                 "cookie_browser": self.cookie_code(),
                 "cookies_file": self.cookies_file_var.get().strip(),
@@ -1577,6 +1862,8 @@ class App(tk.Tk):
             "audio_format": "",
             "audio_bitrate": "",
             "trim": trim,
+            "playlist_from": playlist_from,
+            "playlist_to": playlist_to,
             "subtitle_lang": subtitle_lang,
             "cookie_browser": self.cookie_code(),
             "cookies_file": self.cookies_file_var.get().strip(),
@@ -1608,14 +1895,14 @@ class App(tk.Tk):
     def _download_worker(self, links: list[str], settings: dict, out_dir: Path) -> None:
         """Разворачивает плейлисты и качает по очереди; отмена — через cancel_event."""
         emit = self.events.put
-        items: list[tuple[str, bool]] = []
+        items: list[str] = []
         errors: list[tuple[str, str]] = []
 
         for url in links:
             if self.cancel_event.is_set():
                 break
             if not is_playlist_url(url):
-                items.append((url, False))
+                items.append(url)
                 continue
             emit(("log", f"→ плейлист: {url}"))
             try:
@@ -1631,28 +1918,53 @@ class App(tk.Tk):
             if not entries:
                 if video_url(url):
                     emit(("log", "  плейлист недоступен — качаю сам ролик"))
-                    items.append((url, False))
+                    items.append(url)
                 else:
                     errors.append((url, reason))
                     emit(("log", f"✗ Плейлист недоступен: {reason}"))
                 continue
-            emit(("log", f"  роликов: {len(entries)}"))
-            items.extend((entry, True) for entry in entries)
+            total_entries = len(entries)
+            first, last = playlist_slice(
+                total_entries,
+                settings.get("playlist_from"),
+                settings.get("playlist_to"),
+            )
+            if first > last:
+                reason = (
+                    f"Диапазон не попадает в плейлист "
+                    f"(в нём {total_entries} роликов)."
+                )
+                errors.append((url, reason))
+                emit(("log", f"✗ Плейлист: {reason}"))
+                continue
+            chosen = entries[first - 1 : last]
+            note = ""
+            if first != 1 or last != total_entries:
+                note = f", беру с {first} по {last} ({len(chosen)} шт.)"
+            emit(("log", f"  роликов: {total_entries}{note}"))
+            items.extend(chosen)
 
         total = len(items)
         finished = 0
         skipped_count = 0
+        handled = 0
+
+        def save_state(done: int) -> None:
+            """Сохранить остаток очереди и ошибки — для следующего запуска."""
+            save_queue(list(items[done:]), [error_url for error_url, _ in errors])
+
         if total:
             emit(("log", f"Всего к загрузке: {total}"))
+        save_state(0)
 
-        for index, (url, from_playlist) in enumerate(items, 1):
+        for index, url in enumerate(items, 1):
             if self.cancel_event.is_set():
                 break
             prefix = progress_prefix(index, total)
             emit(("log", f"→ {prefix}{url}  [{settings['summary']}]"))
             try:
                 path, was_skipped = self._download_one(
-                    url, settings, out_dir, index, total, from_playlist
+                    url, settings, out_dir, index, total
                 )
             except Exception as exc:  # отмена, yt_dlp.utils.DownloadError и прочее
                 if self.cancel_event.is_set():
@@ -1661,12 +1973,17 @@ class App(tk.Tk):
                 log_line(f"✗ {url}: {exc}")
                 errors.append((url, message))
                 emit(("log", f"{prefix}✗ {message}"))
+                handled += 1
+                save_state(handled)
                 continue
             finished += 1
             if was_skipped:
                 skipped_count += 1
             else:
                 emit(("log", f"{prefix}✓ Сохранено: {path}"))
+            handled += 1
+            save_state(handled)
+        save_state(handled)
 
         emit(
             (
@@ -1686,9 +2003,12 @@ class App(tk.Tk):
         out_dir: Path,
         index: int,
         total: int,
-        skip_existing: bool = False,
     ) -> tuple[Path, bool]:
-        """Скачать один ролик; возвращает путь и признак пропуска. Отмена — cancel_event."""
+        """Скачать один ролик; возвращает путь и признак пропуска. Отмена — cancel_event.
+
+        Готовый файл из archive.json пропускается, только если совпали ролик,
+        режим/качество, обрезка и папка.
+        """
         emit = self.events.put
         prefix = progress_prefix(index, total)
 
@@ -1727,38 +2047,52 @@ class App(tk.Tk):
                 emit(("log", f"{prefix}Обработка: {name}"))
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        if skip_existing:
-            archived = self._archived_file(url, settings, out_dir)
-            if archived:
-                self._report_skip(archived, index, total)
-                return archived, True
-        options = build_options(
-            settings["mode"],
-            settings["video_quality"],
-            settings["audio_format"],
-            settings["audio_bitrate"],
-            out_dir,
-            progress_hook,
-            postprocessor_hook,
-            subtitles=settings["subtitle_lang"],
-            cookies_from_browser=settings.get("cookie_browser", ""),
-            cookies_file=settings.get("cookies_file", ""),
-        )
-        with yt_dlp.YoutubeDL(options) as ydl:
-            if skip_existing:
-                probe = ydl.extract_info(url, download=False)
-                existing = self._existing_file(ydl, probe, settings, out_dir)
-                if existing:
-                    self._remember_file(url, existing, settings, out_dir)
-                    self._report_skip(existing, index, total)
-                    return existing, True
+        archived = self._archived_file(url, settings, out_dir)
+        if archived:
+            self._report_skip(archived, index, total)
+            return archived, True
+        attempts = format_attempts(settings["mode"], settings["video_quality"])
+        for attempt, fmt in enumerate(attempts):
+            options = build_options(
+                settings["mode"],
+                settings["video_quality"],
+                settings["audio_format"],
+                settings["audio_bitrate"],
+                out_dir,
+                progress_hook,
+                postprocessor_hook,
+                subtitles=settings["subtitle_lang"],
+                cookies_from_browser=settings.get("cookie_browser", ""),
+                cookies_file=settings.get("cookies_file", ""),
+                format_override=fmt,
+            )
+            try:
+                with yt_dlp.YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    if not info:
+                        raise RuntimeError("Не удалось получить данные о видео.")
+                    requested = info.get("requested_downloads") or []
+                    path = Path(
+                        requested[0].get("filepath") or ydl.prepare_filename(info)
+                    )
+                break
+            except Exception as exc:
                 if self.cancel_event.is_set():
-                    raise DownloadCancelled("Загрузка отменена")
-            info = ydl.extract_info(url, download=True)
-            if not info:
-                raise RuntimeError("Не удалось получить данные о видео.")
-            requested = info.get("requested_downloads") or []
-            path = Path(requested[0].get("filepath") or ydl.prepare_filename(info))
+                    raise
+                if attempt + 1 >= len(attempts) or not should_retry_format(str(exc)):
+                    raise
+                reason = short_error(str(exc))
+                log_line(
+                    f"{url}: сбой потока ({reason}), пробую формат "
+                    f"{attempt + 2} из {len(attempts)}"
+                )
+                emit(
+                    (
+                        "log",
+                        f"{prefix}{reason} — пробую другой формат "
+                        f"({attempt + 2} из {len(attempts)})",
+                    )
+                )
 
         downloaded = path
         start, end = settings["trim"]
@@ -1797,7 +2131,8 @@ class App(tk.Tk):
     def _archived_file(self, url: str, settings: dict, out_dir: Path) -> Path | None:
         """Готовый файл из архива — без обращения к YouTube.
 
-        Ключ включает папку и обрезку, поэтому при их смене записи нет.
+        Ключ включает режим/качество, обрезку и папку, поэтому при их смене
+        записи нет.
         """
         key = archive_key(url, settings, out_dir)
         if not key:
@@ -1826,31 +2161,6 @@ class App(tk.Tk):
             return  # тот же файл — не переписываем архив
         archive[key] = str(full)
         save_archive(archive)
-
-    def _existing_file(
-        self, ydl: yt_dlp.YoutubeDL, info: dict, settings: dict, out_dir: Path
-    ) -> Path | None:
-        """Готовый файл ролика с учётом папки, обрезки и расширения после обработки."""
-        if not info:
-            return None
-        try:
-            expected = Path(ydl.prepare_filename(info))
-        except Exception:
-            return None
-        if expected.parent.resolve() != out_dir.resolve():
-            expected = out_dir / expected.name
-        start, end = settings["trim"]
-        if start or end:
-            expected = expected.with_name(
-                f"{expected.stem} [{trim_label(start, end)}]{expected.suffix}"
-            )
-        found = [
-            path
-            for path in expected.parent.glob(f"{glob.escape(expected.stem)}.*")
-            if path.suffix.lower() in MEDIA_SUFFIXES
-        ]
-        found.sort(key=lambda path: path.suffix.lower() != expected.suffix.lower())
-        return found[0] if found else None
 
     def _trim(self, path: Path, start: int | None, end: int | None, prefix: str) -> Path:
         """Обрезать готовый файл по таймингу; возвращает путь фрагмента."""
@@ -1998,6 +2308,8 @@ class App(tk.Tk):
         for key in (
             "cookiefile",
             "cookiesfrombrowser",
+            "js_runtimes",
+            "remote_components",
             "ffmpeg_location",
             "windowsfilenames",
         ):
@@ -2302,6 +2614,8 @@ def _check_playlist_urls() -> None:
         ("https://www.youtube.com/watch?v=rclfoBv_uE4&list=RDMMabc", False),
         ("https://youtu.be/rclfoBv_uE4", False),
         ("https://www.youtube.com/watch?v=rclfoBv_uE4", False),
+        ("https://www.youtube.com/shorts/rclfoBv_uE4", False),
+        ("https://www.youtube.com/live/rclfoBv_uE4", False),
         ("https://www.youtube.com/watch?v=rclfoBv_uE4&list=PL123", True),
         ("https://www.youtube.com/playlist?list=PL123", True),
         ("https://www.youtube.com/playlist?list=RDabc", True),
@@ -2311,6 +2625,19 @@ def _check_playlist_urls() -> None:
     for url, want in cases:
         got = is_playlist_url(url)
         _expect(got == want, f"{url}: {got}, ждали {want}")
+    ids = [
+        ("https://www.youtube.com/watch?v=rclfoBv_uE4", "rclfoBv_uE4"),
+        ("https://youtu.be/rclfoBv_uE4?t=10", "rclfoBv_uE4"),
+        ("https://youtu.be/rclfoBv_uE4?list=RDrclfoBv_uE4", "rclfoBv_uE4"),
+        ("https://www.youtube.com/shorts/rclfoBv_uE4", "rclfoBv_uE4"),
+        ("https://www.youtube.com/live/rclfoBv_uE4", "rclfoBv_uE4"),
+        ("https://www.youtube.com/embed/rclfoBv_uE4", "rclfoBv_uE4"),
+        ("https://www.youtube.com/playlist?list=PL123", ""),
+        ("https://example.com/watch?v=rclfoBv_uE4", ""),
+    ]
+    for url, want in ids:
+        got = video_url(url)
+        _expect(got == want, f"video_url({url}) = {got!r}, ждали {want!r}")
 
 
 def _check_subtitle_choice() -> None:
@@ -2452,6 +2779,276 @@ def _check_translation() -> None:
     )
 
 
+def _check_format_fallback() -> None:
+    video = format_attempts("video", "1080p")
+    _expect(len(video) == 3, f"форматов: {len(video)}")
+    _expect("[ext=mp4]" in video[0], "основной без mp4")
+    _expect("[ext=mp4]" not in video[1] and "height<=1080" in video[1], "запасной 1")
+    _expect(video[2] == "b[height<=1080]/b", f"запасной 2: {video[2]}")
+    best = format_attempts("video", "Лучшее")
+    _expect(len(best) == 3 and "bv*[ext=mp4]+ba[ext=m4a]" in best[0], "лучшее")
+    audio = format_attempts("audio", "1080p")
+    _expect(audio[0] == "ba/b" and len(audio) == 3, f"аудио: {audio}")
+    _expect(
+        should_retry_format(
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden"
+        ),
+        "403 не пойман",
+    )
+    _expect(should_retry_format("Requested format is not available"), "формат")
+    _expect(not should_retry_format("ERROR: Private video"), "лишний повтор")
+    _expect(not should_retry_format("ERROR: HTTP Error 404: Not Found"), "404")
+
+
+def _check_js_runtimes() -> None:
+    runtimes = detect_js_runtimes()
+    for name, path, version in runtimes:
+        _expect(name in JS_RUNTIME_BINARIES, f"неизвестный runtime: {name}")
+        _expect(Path(path).is_file(), f"нет файла: {path}")
+        _expect(bool(version), f"нет версии: {name}")
+    options: dict = {}
+    apply_js_runtimes(options)
+    if runtimes:
+        _expect(
+            list(options.get("js_runtimes", {})) == [name for name, _, _ in runtimes],
+            f"js_runtimes: {options.get('js_runtimes')}",
+        )
+        _expect(
+            options.get("remote_components") == ["ejs:github"],
+            "нет remote_components",
+        )
+    else:
+        _expect("js_runtimes" not in options, "лишние js_runtimes без runtime")
+
+
+def _check_archive_skip() -> None:
+    global ARCHIVE_PATH
+    app = _SelfTestApp()
+    settings = {
+        "mode": "video",
+        "video_quality": "1080p",
+        "audio_format": "",
+        "audio_bitrate": "",
+        "trim": (None, None),
+    }
+    with _self_test_dir({}) as (tmp, media):
+        old = ARCHIVE_PATH
+        ARCHIVE_PATH = tmp / "archive.json"
+        try:
+            _expect(archive_profile(settings) == "video-1080", archive_profile(settings))
+            audio_320 = dict(
+                settings, mode="audio", audio_format="mp3", audio_bitrate="320 kbps"
+            )
+            audio_192 = dict(audio_320, audio_bitrate="192 kbps")
+            flac = dict(settings, mode="audio", audio_format="flac", audio_bitrate="")
+            _expect(archive_profile(audio_320) == "audio-mp3-320", archive_profile(audio_320))
+            _expect(archive_profile(flac) == "audio-flac", archive_profile(flac))
+            _expect(
+                archive_profile(dict(settings, video_quality="Лучшее")) == "video-best",
+                "video-best",
+            )
+            app._remember_file("https://youtu.be/abc12345678", media, settings, tmp)
+            _expect(ARCHIVE_PATH.is_file(), "архив не создан")
+            for url in (
+                "https://www.youtube.com/watch?v=abc12345678",
+                "https://youtu.be/abc12345678?list=RDabc12345678",
+                "https://youtu.be/abc12345678?t=30",
+            ):
+                found = app._archived_file(url, settings, tmp)
+                _expect(found == media.resolve(), f"нет пропуска для {url}: {found}")
+            _expect(
+                app._archived_file("https://youtu.be/other123456", settings, tmp)
+                is None,
+                "чужой ролик пропущен",
+            )
+            for label, other in (
+                ("другое качество", dict(settings, video_quality="720p")),
+                ("Лучшее", dict(settings, video_quality="Лучшее")),
+                ("другой режим", audio_192),
+            ):
+                _expect(
+                    app._archived_file("https://youtu.be/abc12345678", other, tmp) is None,
+                    f"{label} пропущено",
+                )
+            audio_media = tmp / "Ролик.mp3"
+            audio_media.write_bytes(b"")
+            app._remember_file("https://youtu.be/abc12345678", audio_media, audio_320, tmp)
+            _expect(
+                app._archived_file("https://youtu.be/abc12345678", audio_320, tmp)
+                == audio_media.resolve(),
+                "аудио 320 не пропущено",
+            )
+            _expect(
+                app._archived_file("https://youtu.be/abc12345678", audio_192, tmp) is None,
+                "другой битрейт пропущен",
+            )
+            _expect(
+                app._archived_file("https://youtu.be/abc12345678", flac, tmp) is None,
+                "flac пропущен",
+            )
+            _expect(
+                app._archived_file("https://youtu.be/abc12345678", settings, tmp)
+                == media.resolve(),
+                "видео 1080 пропало после записи аудио",
+            )
+            media.unlink()
+            _expect(
+                app._archived_file("https://youtu.be/abc12345678", settings, tmp)
+                is None,
+                "пропуск удалённого файла",
+            )
+        finally:
+            ARCHIVE_PATH = old
+
+
+def _check_playlist_range() -> None:
+    _expect(parse_playlist_number("", "с") is None, "пусто")
+    _expect(parse_playlist_number(" 3 ", "с") == 3, "3")
+    for bad in ("0", "-2", "abc", "2.5", "+5"):
+        try:
+            parse_playlist_number(bad, "с")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"принято: {bad!r}")
+    _expect(
+        saved_playlist_number({"playlist_from": "12"}, "playlist_from") == "12",
+        "сохранено",
+    )
+    _expect(
+        saved_playlist_number({"playlist_from": "0"}, "playlist_from") == "",
+        "ноль",
+    )
+    cases = [
+        ((336, None, None), (1, 336)),
+        ((336, 10, 20), (10, 20)),
+        ((336, None, 5), (1, 5)),
+        ((336, 300, None), (300, 336)),
+        ((336, 300, 400), (300, 336)),
+        ((336, 400, None), (400, 336)),
+    ]
+    for args, want in cases:
+        got = playlist_slice(*args)
+        _expect(got == want, f"playlist_slice{args} = {got}, ждали {want}")
+
+
+def _check_queue_state() -> None:
+    global QUEUE_PATH
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = Path(raw)
+        old = QUEUE_PATH
+        QUEUE_PATH = tmp / "queue.json"
+        old_log = globals()["log_line"]
+        try:
+            _expect(load_queue() == {"pending": [], "failed": []}, "нет файла")
+            save_queue(["https://youtu.be/a"], ["https://youtu.be/b"])
+            _expect(QUEUE_PATH.is_file(), "файл не создан")
+            _expect(
+                load_queue()
+                == {"pending": ["https://youtu.be/a"], "failed": ["https://youtu.be/b"]},
+                "чтение",
+            )
+            QUEUE_PATH.write_text("не json", encoding="utf-8")
+            _expect(load_queue() == {"pending": [], "failed": []}, "битый файл")
+            save_queue([], [])
+            _expect(not QUEUE_PATH.exists(), "пустой файл не удалён")
+
+            urls = [
+                "https://youtu.be/aaaaaaaaaaa",
+                "https://youtu.be/bbbbbbbbbbb",
+                "https://youtu.be/ccccccccccc",
+            ]
+            settings = {
+                "mode": "video",
+                "video_quality": "1080p",
+                "audio_format": "",
+                "audio_bitrate": "",
+                "trim": (None, None),
+                "playlist_from": None,
+                "playlist_to": None,
+                "subtitle_lang": "",
+                "summary": "видео MP4, 1080p",
+            }
+            app = _SelfTestApp()
+            app.cancel_event = threading.Event()
+
+            def fake_download(url, *_args, **_kwargs):
+                if url == urls[1]:
+                    app.cancel_event.set()
+                    raise DownloadCancelled("Загрузка отменена")
+                raise RuntimeError("ERROR: Private video")
+
+            globals()["log_line"] = lambda text: None
+            app._download_one = fake_download
+            app._download_worker(urls, settings, tmp)
+            state = load_queue()
+            _expect(state["failed"] == [urls[0]], f"ошибки: {state}")
+            _expect(state["pending"] == urls[1:], f"очередь: {state}")
+        finally:
+            globals()["log_line"] = old_log
+            QUEUE_PATH = old
+
+
+def _check_mymemory_limits() -> None:
+    _expect(split_mymemory_text("") == [], "пустой текст")
+    _expect(split_mymemory_text("Hello world") == ["Hello world"], "короткий текст")
+    long_text = "word " * 200
+    pieces = split_mymemory_text(long_text)
+    _expect(len(pieces) > 1, f"не разбит: кусков {len(pieces)}")
+    _expect(
+        all(len(piece.encode("utf-8")) <= MYMEMORY_MAX_BYTES for piece in pieces),
+        "кусок больше 500 байт",
+    )
+    _expect(" ".join(pieces).split() == long_text.split(), "слова потеряны")
+    cyr = "Привет мир „ёлка“ — тест! " * 30
+    cyr_pieces = split_mymemory_text(cyr)
+    _expect(
+        all(len(p.encode("utf-8")) <= MYMEMORY_MAX_BYTES for p in cyr_pieces),
+        "кириллица: кусок больше 500 байт",
+    )
+    _expect(
+        parse_mymemory_response(
+            {
+                "responseStatus": 200,
+                "quotaFinished": False,
+                "responseData": {"translatedText": "Ciao &amp; ciao"},
+            }
+        )
+        == "Ciao & ciao",
+        "обычный ответ",
+    )
+    for bad, want in (
+        (
+            {
+                "responseStatus": 200,
+                "quotaFinished": True,
+                "responseData": {"translatedText": "quota"},
+            },
+            "дневной лимит исчерпан",
+        ),
+        (
+            {
+                "responseStatus": 200,
+                "responseData": {
+                    "translatedText": "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY"
+                },
+            },
+            "дневной лимит исчерпан",
+        ),
+        (
+            {"responseStatus": 403, "responseDetails": "bad langpair"},
+            "bad langpair",
+        ),
+        ({"responseStatus": 200, "responseData": {"translatedText": ""}}, "пустой ответ"),
+    ):
+        try:
+            parse_mymemory_response(bad)
+        except RuntimeError as exc:
+            _expect(str(exc) == want, f"{bad}: {exc}")
+        else:
+            raise AssertionError(f"принят плохой ответ: {bad}")
+
+
 def _check_translate_errors() -> None:
     http = urllib.error.HTTPError("u", 429, "Too Many", {}, None)
     _expect(translate_error_reason(http) == "HTTP 429", "429")
@@ -2463,7 +3060,7 @@ def _check_translate_errors() -> None:
 
 
 def run_self_test() -> int:
-    """Офлайн-проверки логики субтитров и перевода. 0 — всё хорошо, 1 — есть провал."""
+    """Офлайн-проверки логики программы. 0 — всё хорошо, 1 — есть провал."""
     try:
         sys.stdout.reconfigure(errors="replace")  # консоль Windows и кириллица
     except Exception:
@@ -2477,6 +3074,12 @@ def run_self_test() -> int:
         ("удаление пустых файлов", _check_empty_subtitles),
         ("батчинг перевода", _check_translation),
         ("причины сбоя перевода", _check_translate_errors),
+        ("повтор при HTTP 403", _check_format_fallback),
+        ("JS runtime для YouTube", _check_js_runtimes),
+        ("пропуск по archive.json", _check_archive_skip),
+        ("диапазон плейлиста", _check_playlist_range),
+        ("очередь и ошибки", _check_queue_state),
+        ("лимиты MyMemory", _check_mymemory_limits),
     ]
     failed = 0
     for name, check in checks:
