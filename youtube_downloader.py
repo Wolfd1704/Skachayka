@@ -600,9 +600,16 @@ def saved_browser_label(saved: dict) -> str:
 def is_playlist_url(url: str) -> bool:
     """Ссылка ведёт на плейлист или канал YouTube, а не на отдельный ролик."""
     parsed = urlparse(url)
-    if "youtu" not in parsed.netloc.lower():
+    host = parsed.netloc.lower()
+    if "youtu" not in host:
         return False
-    if (parse_qs(parsed.query).get("list") or [""])[0]:
+    playlist = (parse_qs(parsed.query).get("list") or [""])[0]
+    if playlist:
+        # «Микс» (list=RD…) у ссылки на ролик — радиоподборка YouTube, а не плейлист:
+        # иначе вместо одного ролика скачиваются сотни чужих видео.
+        linked = bool(video_url(url)) or (host.endswith("youtu.be") and bool(parsed.path.strip("/")))
+        if playlist.startswith("RD") and linked:
+            return False
         return True
     return any(
         marker in parsed.path
@@ -2289,6 +2296,23 @@ def _check_chunks() -> None:
     _expect(len(subtitle_chunks(long_cue)) == 1, "длинная реплика — своя пачка")
 
 
+def _check_playlist_urls() -> None:
+    cases = [
+        ("https://youtu.be/rclfoBv_uE4?list=RDrclfoBv_uE4", False),
+        ("https://www.youtube.com/watch?v=rclfoBv_uE4&list=RDMMabc", False),
+        ("https://youtu.be/rclfoBv_uE4", False),
+        ("https://www.youtube.com/watch?v=rclfoBv_uE4", False),
+        ("https://www.youtube.com/watch?v=rclfoBv_uE4&list=PL123", True),
+        ("https://www.youtube.com/playlist?list=PL123", True),
+        ("https://www.youtube.com/playlist?list=RDabc", True),
+        ("https://www.youtube.com/@channel", True),
+        ("https://example.com/watch?v=x&list=RD1", False),
+    ]
+    for url, want in cases:
+        got = is_playlist_url(url)
+        _expect(got == want, f"{url}: {got}, ждали {want}")
+
+
 def _check_subtitle_choice() -> None:
     app = _SelfTestApp()
     srt_ru = "1\n00:00:01,000 --> 00:00:02,000\nрусский текст\n"
@@ -2448,6 +2472,7 @@ def run_self_test() -> int:
         ("parse_timecode", _check_parse_timecode),
         ("parse_srt", _check_parse_srt),
         ("subtitle_chunks", _check_chunks),
+        ("ссылки: плейлист или ролик", _check_playlist_urls),
         ("выбор языка субтитров", _check_subtitle_choice),
         ("удаление пустых файлов", _check_empty_subtitles),
         ("батчинг перевода", _check_translation),
