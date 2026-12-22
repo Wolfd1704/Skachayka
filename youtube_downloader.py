@@ -2051,6 +2051,7 @@ class App(tk.Tk):
         if archived:
             self._report_skip(archived, index, total)
             return archived, True
+        parts_before = set(out_dir.glob("*.part")) if out_dir.exists() else set()
         attempts = format_attempts(settings["mode"], settings["video_quality"])
         for attempt, fmt in enumerate(attempts):
             options = build_options(
@@ -2079,6 +2080,14 @@ class App(tk.Tk):
             except Exception as exc:
                 if self.cancel_event.is_set():
                     raise
+                # Убрать частичный файл неудавшейся попытки, чтобы не оставлять
+                # «осиротевший» .part рядом с готовым результатом.
+                for part in out_dir.glob("*.part"):
+                    if part not in parts_before:
+                        try:
+                            part.unlink()
+                        except OSError:
+                            pass
                 if attempt + 1 >= len(attempts) or not should_retry_format(str(exc)):
                     raise
                 reason = short_error(str(exc))
